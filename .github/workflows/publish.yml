@@ -1,13 +1,7 @@
 name: Publish to npm
 
 on:
-  push:
-    tags:
-      - 'v*'
-  workflow_run:
-    workflows: ["Auto Tag"]
-    types: [completed]
-  workflow_dispatch:
+  workflow_dispatch: 
 
 permissions:
   contents: read
