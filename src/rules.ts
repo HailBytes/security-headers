@@ -11,19 +11,113 @@ function getHeader(headers: RawHeaders, name: string): string | undefined {
 }
 
 /**
- * Returns the source tokens of a CSP directive, or undefined if the directive
- * is absent. e.g. extractCspDirective("default-src 'self'; frame-ancestors 'none'", 'frame-ancestors')
- * => ["'none'"].
+ * CSP directive names used to recover policies when fetch()/Headers coalesces
+ * multiple Content-Security-Policy header lines into one comma-joined string
+ * (see https://github.com/HailBytes/security-headers/issues/117).
  */
-function extractCspDirective(csp: string, directive: string): string[] | undefined {
+const CSP_DIRECTIVE_NAMES = new Set([
+  'base-uri',
+  'block-all-mixed-content',
+  'child-src',
+  'connect-src',
+  'default-src',
+  'font-src',
+  'form-action',
+  'frame-ancestors',
+  'frame-src',
+  'img-src',
+  'manifest-src',
+  'media-src',
+  'navigate-to',
+  'object-src',
+  'plugin-types',
+  'prefetch-src',
+  'report-to',
+  'report-uri',
+  'require-trusted-types-for',
+  'sandbox',
+  'script-src',
+  'script-src-attr',
+  'script-src-elem',
+  'style-src',
+  'style-src-attr',
+  'style-src-elem',
+  'trusted-types',
+  'upgrade-insecure-requests',
+  'worker-src',
+]);
+
+/**
+ * Split a CSP header value into individual policies.
+ * Supports `\n`-joined values (Set-Cookie-style) and fetch() comma-coalescing
+ * between policies (`report-to …, default-src …`).
+ */
+function splitCspPolicies(raw: string): string[] {
+  const chunks = raw.split(/\n+/).map(s => s.trim()).filter(Boolean);
+  const policies: string[] = [];
+  for (const chunk of chunks.length > 0 ? chunks : [raw.trim()]) {
+    if (!chunk) continue;
+    policies.push(...splitCoalescedCspPolicies(chunk));
+  }
+  return policies.length > 0 ? policies : [];
+}
+
+/**
+ * Undici/fetch joins duplicate CSP headers with ", ". CSP source lists are
+ * space-separated, so a comma before a known directive name is treated as a
+ * policy boundary — not a source-list separator.
+ */
+function splitCoalescedCspPolicies(segment: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  const re = /,\s+([a-zA-Z][a-zA-Z0-9-]*)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(segment)) !== null) {
+    if (!CSP_DIRECTIVE_NAMES.has(match[1].toLowerCase())) continue;
+    const head = segment.slice(start, match.index).trim();
+    if (head) parts.push(head);
+    // Next policy begins at the directive name (not the comma).
+    start = match.index + match[0].length - match[1].length;
+  }
+  const tail = segment.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts.length > 0 ? parts : [segment];
+}
+
+function extractCspDirectiveFromPolicy(policy: string, directive: string): string[] | undefined {
   const lower = directive.toLowerCase();
-  for (const part of csp.split(';')) {
+  for (const part of policy.split(';')) {
     const tokens = part.trim().split(/\s+/);
     if (tokens.length && tokens[0].toLowerCase() === lower) {
       return tokens.slice(1);
     }
   }
   return undefined;
+}
+
+/**
+ * Returns the source tokens of a CSP directive, or undefined if the directive
+ * is absent from every policy. When multiple policies define the directive,
+ * returns the first policy's tokens (presence checks). Permissive-source
+ * checks use {@link cspDirectiveHasPermissiveSource} across all policies.
+ * e.g. extractCspDirective("default-src 'self'; frame-ancestors 'none'", 'frame-ancestors')
+ * => ["'none'"].
+ */
+function extractCspDirective(csp: string, directive: string): string[] | undefined {
+  for (const policy of splitCspPolicies(csp)) {
+    const sources = extractCspDirectiveFromPolicy(policy, directive);
+    if (sources !== undefined) return sources;
+  }
+  return undefined;
+}
+
+/** True if any individual CSP policy defines `directive` with a permissive source. */
+function cspDirectiveHasPermissiveSource(csp: string, directive: string): boolean {
+  for (const policy of splitCspPolicies(csp)) {
+    const sources = extractCspDirectiveFromPolicy(policy, directive);
+    if (sources !== undefined && sources.some(isPermissiveSource)) return true;
+  }
+  return false;
 }
 
 /**
@@ -128,10 +222,9 @@ export function checkCSP(headers: RawHeaders): HeaderFinding {
   // script-src. img-src/style-src/font-src/media-src are intentionally omitted
   // as a wildcard there is low-risk and commonly legitimate.
   const wildcardDirectives = ['default-src', 'script-src', 'connect-src', 'form-action', 'frame-src', 'worker-src', 'object-src', 'base-uri'];
-  const wildcarded = wildcardDirectives.filter(d => {
-    const sources = extractCspDirective(raw, d);
-    return sources !== undefined && sources.some(isPermissiveSource);
-  });
+  // Check every policy: a wildcard in any policy that defines the directive is
+  // a real misconfiguration (and fetch() may have comma-joined multiple CSPs).
+  const wildcarded = wildcardDirectives.filter(d => cspDirectiveHasPermissiveSource(raw, d));
   if (wildcarded.length > 0) {
     score -= 5;
     findings.push(`Wildcard or bare-scheme source in ${wildcarded.join(', ')} allows any origin`);
@@ -174,8 +267,19 @@ export function checkXFrameOptions(headers: RawHeaders): HeaderFinding {
   const hasFrameAncestors = frameAncestors !== undefined;
   // A frame-ancestors directive only protects if it actually restricts origins.
   // `frame-ancestors *` / `frame-ancestors https:` allow embedding by any origin.
-  const frameAncestorsProtective =
-    hasFrameAncestors && frameAncestors!.length > 0 && !frameAncestors!.some(isPermissiveSource);
+  // Across multiple CSP policies (incl. fetch()-coalesced headers), treat as
+  // protective only when some policy restricts and none define a permissive list.
+  const frameAncestorsProtective = !!csp && (() => {
+    let sawRestrictive = false;
+    let sawPermissive = false;
+    for (const policy of splitCspPolicies(csp)) {
+      const sources = extractCspDirectiveFromPolicy(policy, 'frame-ancestors');
+      if (sources === undefined) continue;
+      if (sources.length === 0 || sources.some(isPermissiveSource)) sawPermissive = true;
+      else sawRestrictive = true;
+    }
+    return sawRestrictive && !sawPermissive;
+  })();
 
   if (!raw && !hasFrameAncestors) return {
     header: 'X-Frame-Options', score: 0, maxScore: 15, status: 'missing',
