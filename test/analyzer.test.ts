@@ -173,6 +173,30 @@ describe('checkCSP', () => {
     expect(r.findings.some(f => f.includes('Wildcard'))).toBe(true);
   });
 
+  // Regression: https://github.com/HailBytes/security-headers/issues/117
+  // fetch()/Headers coalesce multiple CSP header lines with ", ", which used to
+  // hide directives (e.g. default-src *) that land after the comma.
+  it('detects wildcard when a second CSP policy is comma-coalesced (issue #117)', () => {
+    const edge = 'report-to csp-endpoint';
+    const origin = "default-src *; script-src 'self'; object-src 'none'; form-action 'self'; base-uri 'self'";
+    const joined = `${edge}, ${origin}`;
+    const hidden = checkCSP({ 'content-security-policy': joined });
+    const alone = checkCSP({ 'content-security-policy': origin });
+    expect(hidden.status).toBe('warning');
+    expect(hidden.findings.some(f => /Wildcard/i.test(f) && /default-src/i.test(f))).toBe(true);
+    expect(hidden.score).toBe(alone.score);
+    expect(hidden.status).toBe(alone.status);
+  });
+
+  it('honours form-action / base-uri when split across newline-joined CSP policies', () => {
+    const r = checkCSP({
+      'content-security-policy': "upgrade-insecure-requests\ndefault-src 'self'; form-action 'self'; base-uri 'self'",
+    });
+    expect(r.status).toBe('good');
+    expect(r.score).toBe(20);
+    expect(r.findings).toEqual([]);
+  });
+
   it('detects wildcard in script-src', () => {
     const r = checkCSP({ 'content-security-policy': "default-src 'self'; script-src *" });
     expect(r.findings.some(f => f.includes('Wildcard'))).toBe(true);
@@ -382,6 +406,14 @@ describe('checkXFrameOptions', () => {
 
   it('CSP frame-ancestors satisfies X-Frame-Options check', () => {
     const r = checkXFrameOptions({ 'content-security-policy': "default-src 'self'; frame-ancestors 'none'" });
+    expect(r.score).toBe(15);
+    expect(r.status).toBe('good');
+  });
+
+  it('CSP frame-ancestors still protects when coalesced after another CSP policy (issue #117)', () => {
+    const r = checkXFrameOptions({
+      'content-security-policy': "report-to csp-endpoint, frame-ancestors 'none'",
+    });
     expect(r.score).toBe(15);
     expect(r.status).toBe('good');
   });
